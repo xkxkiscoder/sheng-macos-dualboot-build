@@ -1,0 +1,242 @@
+name: build-macos-hyperos-dualboot
+
+on:
+  workflow_dispatch:
+    inputs:
+      macos_part_bytes:
+        description: "Exact byte size of the macos GPT partition (from partition_plan.json)"
+        type: string
+        default: "124555079680"
+      data_gib:
+        description: "Persistent macOS Data store size in GiB"
+        type: string
+        default: "90"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macos-hyperos-dualboot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    steps:
+      - name: checkout ci repo
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: checkout pinned UniXNU-sheng v1.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: v1.0.0
+          path: device
+          submodules: recursive
+
+      - name: checkout pinned UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 24d4779e28a6536f18d42bdcb1ea5ce8f5a09009
+          path: UniXNU
+          submodules: recursive
+
+      - name: checkout pinned NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+
+      - name: checkout pinned uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools dosfstools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          DOSFS_PREFIX=$(brew --prefix dosfstools)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+            echo "$DOSFS_PREFIX/sbin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy mdir ipsw unifdef zstd mkfs.vfat; do
+            command -v "$t" >/dev/null || [ -x "$DOSFS_PREFIX/sbin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: patch macos partition selection and run host tests
+        run: |
+          python3 ci/patches/apply_macos_part_patch.py --device device
+          df -h
+
+      - name: validate secrets without printing
+        env:
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          [ -n "$UNIXNU_LAB_PASSWORD" ] || { echo "Secret UNIXNU_LAB_PASSWORD is empty" >&2; exit 1; }
+          [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]] || { echo "Secret UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits" >&2; exit 1; }
+          echo "Secrets validated (values redacted)."
+
+      - name: package macOS 27.3 (12GB)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_gib }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng \
+            --init-data
+
+      - name: build 4K FAT32 esp.img
+        env:
+          MACOS_PART_BYTES: ${{ inputs.macos_part_bytes }}
+        run: |
+          mkdir -p out_release
+          python3 ci/scripts/build_esp_and_root.py \
+            --mode esp \
+            --unixnu "$(pwd)/UniXNU" \
+            --device "$(pwd)/device" \
+            --work-dir "$(pwd)/$WORK_DIR" \
+            --macos-part-bytes "$MACOS_PART_BYTES" \
+            --out-esp "$(pwd)/out_release/esp.img"
+
+      - name: free build tree before root image
+        run: |
+          rm -rf "$WORK_DIR/tree"
+          df -h
+
+      - name: build verified vroot tables and macos-root.img
+        env:
+          MACOS_PART_BYTES: ${{ inputs.macos_part_bytes }}
+        run: |
+          python3 ci/scripts/build_esp_and_root.py \
+            --mode root \
+            --unixnu "$(pwd)/UniXNU" \
+            --device "$(pwd)/device" \
+            --work-dir "$(pwd)/$WORK_DIR" \
+            --macos-part-bytes "$MACOS_PART_BYTES" \
+            --out-esp "$(pwd)/out_release/esp.img"
+          rm -rf UniXNU/out/ipsw
+          df -h
+
+      - name: compress and prepare draft release bundle
+        run: |
+          cp -f "$WORK_DIR/boot/boot-12gb.img" out_release/boot-12gb.img
+          cp -f "$WORK_DIR/runtime/data.dbr" out_release/data.dbr
+          cp -f "$WORK_DIR/package.manifest.json" out_release/package.manifest.json
+          cp -f "$WORK_DIR/userdata/userdata-root.json" out_release/userdata-root.json
+
+          zstd -T0 -3 -f out_release/esp.img -o out_release/esp.img.zst
+          rm -f out_release/esp.img
+
+          zstd -T0 -3 -c "$WORK_DIR/userdata/userdata-root.img" | split -b 1024m - out_release/macos-root.img.zst.part-
+          rm -f "$WORK_DIR/userdata/userdata-root.img"
+
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          out = Path("out_release")
+          lines = []
+          for p in sorted(out.iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS":
+                  h = hashlib.sha256()
+                  with p.open("rb") as f:
+                      for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                          h.update(chunk)
+                  lines.append(f"{h.hexdigest()}  {p.name}")
+          (out / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+          ls -lh out_release
+
+      - name: publish private draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --draft \
+            --title "sheng macOS+HyperOS dualboot build ${GITHUB_RUN_ID}" \
+            --notes "Draft build output for personal dual-boot setup. Delete repository and release after downloading." \
+            out_release/*
+
+      - name: upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_id }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*
