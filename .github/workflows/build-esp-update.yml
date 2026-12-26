@@ -1,0 +1,240 @@
+name: build-esp-update
+
+on:
+  workflow_dispatch:
+    inputs:
+      sheng_ref:
+        description: "UniXNU-sheng commit or ref"
+        type: string
+        default: "82b9ecf61bb4509fd69581cc8e160cc4a2e81272"
+      unixnu_ref:
+        description: "UniXNU core commit or ref"
+        type: string
+        default: "4a9aab78c1f42c1819ad8e994da7743e4ad1e14a"
+      seed_release_tag:
+        description: "Draft release tag containing the original data.dbr"
+        type: string
+        default: "build-51933460164"
+      seed_sha256:
+        description: "Expected SHA-256 of the preserved data.dbr"
+        type: string
+        default: "a705bf06f83d4404bbe36ee0c8b4042273af8b846844a4c8ff0fe33ff1adc816"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: esp-update-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+      UNIXNU_IPSW_JOBS: "16"
+    steps:
+      - name: checkout ci repo
+        uses: actions/checkout@v4
+        with:
+          path: ci
+
+      - name: checkout UniXNU-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.sheng_ref }}
+          path: device
+          submodules: recursive
+
+      - name: checkout UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: checkout pinned NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 13fdbead63070f54d7f0a95dfbbac80874fc1c81
+          path: NativeMetal
+
+      - name: checkout pinned uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools dosfstools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          DOSFS_PREFIX=$(brew --prefix dosfstools)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+            echo "$DOSFS_PREFIX/sbin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy mdir ipsw unifdef zstd mkfs.vfat; do
+            command -v "$t" >/dev/null || [ -x "$DOSFS_PREFIX/sbin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: patch macos partition selection and run host tests
+        run: |
+          python3 ci/patches/apply_macos_part_patch.py --device device
+          df -h
+
+      - name: validate secret without printing
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]] || { echo "Secret UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits" >&2; exit 1; }
+          echo "UNIXNU_UNIQUE_CHIP_ID validated (value redacted)."
+
+      - name: download and verify preserved data.dbr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEED_TAG: ${{ inputs.seed_release_tag }}
+          SEED_SHA: ${{ inputs.seed_sha256 }}
+        run: |
+          mkdir -p preserved
+          gh release download "$SEED_TAG" --repo "$GITHUB_REPOSITORY" -p data.dbr -D preserved
+          python3 - "$SEED_SHA" <<'PY'
+          import hashlib, pathlib, sys
+          p = pathlib.Path("preserved/data.dbr")
+          got = hashlib.sha256(p.read_bytes()).hexdigest()
+          if got != sys.argv[1].lower():
+              raise SystemExit(f"data.dbr SHA-256 mismatch: {got} != {sys.argv[1]}")
+          print(f"[OK] Preserved data.dbr verified ({p.stat().st_size} B, sha256={got})")
+          PY
+
+      - name: package lossless macOS 27.3 (12GB) reusing data.dbr
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh \
+            --os macos \
+            --page-size 16k \
+            --ram 12gb \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng \
+            --data-ramdisk "$GITHUB_WORKSPACE/preserved/data.dbr"
+
+      - name: build 4K FAT32 esp.img
+        run: |
+          mkdir -p out_esp
+          python3 ci/scripts/build_esp_and_root.py \
+            --mode esp \
+            --unixnu "$(pwd)/UniXNU" \
+            --device "$(pwd)/device" \
+            --work-dir "$(pwd)/$WORK_DIR" \
+            --macos-part-bytes 124555071488 \
+            --out-esp "$(pwd)/out_esp/esp.img"
+
+      - name: compress and prepare draft release bundle
+        run: |
+          zstd -T0 -3 -f out_esp/esp.img -o out_esp/esp.img.zst
+          rm -f out_esp/esp.img
+          cp -f "$WORK_DIR/package.manifest.json" out_esp/package.manifest.json
+          cp -f "$WORK_DIR/runtime/inputs.json" out_esp/inputs.json
+          cp -f "$WORK_DIR/boot/boot-12gb.img" out_esp/boot-12gb.img
+
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          out = Path("out_esp")
+          lines = []
+          for p in sorted(out.iterdir()):
+              if p.is_file() and p.name != "SHA256SUMS":
+                  h = hashlib.sha256()
+                  with p.open("rb") as f:
+                      for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                          h.update(chunk)
+                  lines.append(f"{h.hexdigest()}  {p.name}")
+          (out / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print("\n".join(lines))
+          PY
+          ls -lh out_esp
+
+      - name: publish private draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="esp-update-${GITHUB_RUN_ID}"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --draft \
+            --title "sheng macOS ESP update ${GITHUB_RUN_ID}" \
+            --notes "Lossless ESP update reusing preserved data.dbr (UniXNU-sheng main + companion pins)." \
+            out_esp/*
+
+      - name: upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-update-logs-${{ github.run_id }}
+          retention-days: 3
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/logs/*
