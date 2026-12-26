@@ -26,6 +26,7 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+      UNIXNU_IPSW_JOBS: "16"
     steps:
       - name: checkout ci repo
         uses: actions/checkout@v4
@@ -173,7 +174,7 @@ jobs:
 
       - name: free build tree before root image
         run: |
-          rm -rf "$WORK_DIR/tree"
+          sudo rm -rf "$WORK_DIR/tree" uefi-sheng
           df -h
 
       - name: build verified vroot tables and macos-root.img
@@ -225,7 +226,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_ID}"
+          gh --version
           gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
             --draft \
             --title "sheng macOS+HyperOS dualboot build ${GITHUB_RUN_ID}" \
             --notes "Draft build output for personal dual-boot setup. Delete repository and release after downloading." \
