@@ -23,6 +23,11 @@ on:
         description: "Expected SHA-256 of the preserved data.dbr"
         type: string
         default: "a705bf06f83d4404bbe36ee0c8b4042273af8b846844a4c8ff0fe33ff1adc816"
+      runner:
+        description: "GitHub-hosted macOS runner label"
+        type: choice
+        options: ["macos-26", "macos-15", "macos-15-intel"]
+        default: "macos-26"
 
 permissions:
   contents: write
@@ -33,7 +38,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
