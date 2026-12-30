@@ -6,15 +6,15 @@ on:
       sheng_ref:
         description: "UniXNU-sheng commit or ref"
         type: string
-        default: "989cd27e39b52b74dad43d1f2b20541111d936ca"
+        default: "d08f67e108e3a123ad42b42c308fbc417da20951"
       unixnu_ref:
         description: "UniXNU core commit or ref"
         type: string
-        default: "8d507acef18c003e276199af3a72edecf27fa881"
+        default: "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
       nativemetal_ref:
         description: "NativeMetal commit or ref"
         type: string
-        default: "46e522aa14d1ee44737b507b442fb0204e431352"
+        default: "2ff51c48d99817a3ae586108388e8a3af4cd219b"
       seed_release_tag:
         description: "Draft release tag containing the original data.dbr"
         type: string
@@ -235,7 +235,7 @@ jobs:
             --target "$GITHUB_SHA" \
             --draft \
             --title "sheng macOS ESP update ${GITHUB_RUN_ID}" \
-            --notes "Lossless ESP update reusing preserved data.dbr (UniXNU-sheng v1.1.1 989cd27e + v1.1.1 companion pins)." \
+            --notes "Lossless ESP update reusing preserved data.dbr (UniXNU-sheng v1.1.2 d08f67e1 + v1.1.2 companion pins)." \
             out_esp/*
 
       - name: upload build logs on failure
