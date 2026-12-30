@@ -184,6 +184,9 @@ jobs:
       - name: free build tree before root image
         run: |
           sudo rm -rf "$WORK_DIR/tree" uefi-sheng
+          # Free the decrypted AEA archives (~16 GiB) that are no longer needed
+          # after the vroot tables were hashed; small runners have tight disk.
+          rm -f UniXNU/out/ipsw/*/*.aea
           df -h
 
       - name: build verified vroot tables and macos-root.img
